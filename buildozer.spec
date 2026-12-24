@@ -4,9 +4,9 @@ package.name = ghostshell
 package.domain = org.ghostshell
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas
-version = 0.1
+version = 0.2.0
 requirements = python3,kivy==2.3.1,pillow
-orientation = portrait
+orientation = landscape
 fullscreen = 0
 android.permissions = INTERNET,ACCESS_NETWORK_STATE,ACCESS_WIFI_STATE,CAMERA
 android.api = 33

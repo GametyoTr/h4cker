@@ -14,6 +14,7 @@ from kivy.clock import Clock
 from kivy.core.clipboard import Clipboard
 from kivy.core.window import Window
 from kivy.graphics import Color, Line, Rectangle
+from kivy.metrics import dp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.camera import Camera
@@ -382,10 +383,10 @@ class GhostShellHUD(FloatLayout):
         self.draw_color_idx = 0
         self.draw_width = 2.5
         self.drawing_enabled = True
-        self.matrix_enabled = True
+        self.matrix_enabled = False
         self.scanlines_enabled = True
         self.hud_brackets_enabled = True
-        self.camera_enabled = True
+        self.camera_enabled = False
         self.log_filter = "ALL"  # ALL | OK | WARN | SCAN
 
         self.charset_keys = list(MATRIX_CHARSETS.keys())
@@ -401,7 +402,7 @@ class GhostShellHUD(FloatLayout):
         self.current_line = None
 
         self.log_entries = collections.deque(maxlen=120)
-        self.visible_log_count = 13
+        self.visible_log_count = 16
 
         self.controller = GhostShellController(self.log, self.sync_status_labels)
 
@@ -418,102 +419,125 @@ class GhostShellHUD(FloatLayout):
             self.hud_color = Color(0.0, 1.0, 0.35, 0.55)
             self.hud_lines = []
 
-        # Sol üst kamera paneli
+        self.main_layout = BoxLayout(
+            orientation="vertical",
+            padding=dp(12),
+            spacing=dp(8),
+            size_hint=(0.97, 0.94),
+            pos_hint={"x": 0.015, "y": 0.03},
+        )
+
+        header = BoxLayout(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(46),
+            spacing=dp(12),
+        )
+        self.title_label = Label(
+            text="GHOSTSHELL",
+            font_size="22sp",
+            bold=True,
+            color=(0.22, 1.0, 0.08, 1.0),
+            size_hint_x=0.25,
+            halign="left",
+            valign="middle",
+        )
+        self.title_label.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+        self.nearest_label = Label(
+            text="EN YAKIN: --",
+            font_size="13sp",
+            color=(0.0, 1.0, 0.35, 1.0),
+            size_hint_x=0.43,
+            halign="left",
+            valign="middle",
+        )
+        self.nearest_label.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+        self.stats_label = Label(
+            text="AKTIF: 0 | AVG: --",
+            font_size="12sp",
+            color=(0.0, 0.85, 0.3, 0.95),
+            size_hint_x=0.32,
+            halign="right",
+            valign="middle",
+        )
+        self.stats_label.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+        header.add_widget(self.title_label)
+        header.add_widget(self.nearest_label)
+        header.add_widget(self.stats_label)
+        self.main_layout.add_widget(header)
+
+        content = BoxLayout(
+            orientation="horizontal",
+            spacing=dp(10),
+        )
+        left_panel = BoxLayout(
+            orientation="vertical",
+            size_hint_x=0.38,
+            spacing=dp(6),
+        )
         self.cam_container = BoxLayout(
-            size_hint=(0.30, 0.22),
-            pos_hint={"x": 0.02, "top": 0.94},
+            orientation="vertical",
+            size_hint=(1, 1),
         )
         self.camera_widget = None
         self.cam_status_label = None
         self._setup_camera()
-        self.add_widget(self.cam_container)
+        left_panel.add_widget(self.cam_container)
+        content.add_widget(left_panel)
 
-        # Üst başlık ve durum bilgileri
-        self.title_label = Label(
-            text="GHOSTSHELL // HUD",
-            font_size="20sp",
-            bold=True,
-            color=(0.22, 1.0, 0.08, 1.0),
-            size_hint=(0.45, 0.05),
-            pos_hint={"center_x": 0.52, "top": 0.985},
+        right_panel = BoxLayout(
+            orientation="vertical",
+            size_hint_x=0.62,
+            padding=(dp(10), dp(6)),
         )
-        self.add_widget(self.title_label)
-
-        self.nearest_label = Label(
-            text="EN YAKIN: -- | AG: --",
-            font_size="12sp",
-            color=(0.0, 1.0, 0.35, 1.0),
-            size_hint=(0.48, 0.045),
-            pos_hint={"center_x": 0.52, "top": 0.94},
-        )
-        self.add_widget(self.nearest_label)
-
-        self.stats_label = Label(
-            text="AKTIF: 0 | AVG: -- | FPS: 0",
-            font_size="11sp",
-            color=(0.0, 0.85, 0.3, 0.95),
-            size_hint=(0.48, 0.04),
-            pos_hint={"center_x": 0.52, "top": 0.895},
-        )
-        self.add_widget(self.stats_label)
-
-        # Sağ üst kayan log paneli
         self.log_label = Label(
-            text="",
-            font_size="11sp",
+            text="GHOSTSHELL hazirlaniyor...",
+            font_size="12sp",
             color=(0.0, 1.0, 0.35, 1.0),
             halign="left",
             valign="top",
-            size_hint=(0.48, 0.44),
-            pos_hint={"right": 0.98, "top": 0.96},
         )
         self.log_label.bind(size=lambda inst, val: setattr(inst, "text_size", val))
-        self.add_widget(self.log_label)
+        right_panel.add_widget(self.log_label)
+        content.add_widget(right_panel)
+        self.main_layout.add_widget(content)
 
-        # Alt kontrol satırları (2 satır kompakt buton)
-        row_top = BoxLayout(
-            size_hint=(0.96, 0.06),
-            pos_hint={"x": 0.02, "y": 0.095},
-            spacing=5,
+        button_rows = (
+            (
+                ("TARA", (0.0, 0.45, 0.18, 1.0), lambda: self.controller.start_scan()),
+                ("DURDUR", (0.45, 0.15, 0.05, 1.0), lambda: self.controller.stop_scan()),
+                ("GW PROBE", (0.0, 0.32, 0.25, 1.0), lambda: self.controller.probe_single_ip(self.controller.gateway_guess)),
+                ("RAPOR", (0.0, 0.35, 0.2, 1.0), self._copy_and_save_report),
+                ("OTO-TARA", (0.0, 0.28, 0.15, 1.0), self.controller.toggle_auto_rescan),
+                ("KAMERA", (0.05, 0.28, 0.30, 1.0), self._toggle_camera),
+            ),
+            (
+                ("SIL", (0.35, 0.1, 0.1, 1.0), self.clear_drawings),
+                ("GERI AL", (0.2, 0.25, 0.1, 1.0), self.undo_last_line),
+                ("RENK", (0.0, 0.35, 0.18, 1.0), self.cycle_draw_color),
+                ("MATRIX", (0.0, 0.35, 0.18, 1.0), self.cycle_matrix_mode),
+                ("LOG-FILTRE", (0.0, 0.28, 0.22, 1.0), self.cycle_log_filter),
+            ),
         )
-        row_bot = BoxLayout(
-            size_hint=(0.96, 0.06),
-            pos_hint={"x": 0.02, "y": 0.025},
-            spacing=5,
-        )
-
-        btn_scan = Button(text="TARA", font_size="11sp", background_color=(0.0, 0.45, 0.18, 1.0))
-        btn_stop = Button(text="DURDUR", font_size="11sp", background_color=(0.45, 0.15, 0.05, 1.0))
-        btn_gw = Button(text="GW PROBE", font_size="11sp", background_color=(0.0, 0.32, 0.25, 1.0))
-        btn_rep = Button(text="RAPOR", font_size="11sp", background_color=(0.0, 0.35, 0.2, 1.0))
-        btn_auto = Button(text="OTO-TARA", font_size="11sp", background_color=(0.0, 0.28, 0.15, 1.0))
-
-        btn_scan.bind(on_press=lambda *_: self.controller.start_scan())
-        btn_stop.bind(on_press=lambda *_: self.controller.stop_scan())
-        btn_gw.bind(on_press=lambda *_: self.controller.probe_single_ip(self.controller.gateway_guess))
-        btn_rep.bind(on_press=lambda *_: self._copy_and_save_report())
-        btn_auto.bind(on_press=lambda *_: self.controller.toggle_auto_rescan())
-
-        for b in (btn_scan, btn_stop, btn_gw, btn_rep, btn_auto):
-            row_top.add_widget(b)
-
-        btn_clear = Button(text="SIL", font_size="11sp", background_color=(0.35, 0.1, 0.1, 1.0))
-        btn_undo = Button(text="GERI AL", font_size="11sp", background_color=(0.2, 0.25, 0.1, 1.0))
-        btn_col = Button(text="RENK", font_size="11sp", background_color=(0.0, 0.35, 0.18, 1.0))
-        btn_mat = Button(text="MATRIX", font_size="11sp", background_color=(0.0, 0.35, 0.18, 1.0))
-        btn_flt = Button(text="LOG-FILTRE", font_size="11sp", background_color=(0.0, 0.28, 0.22, 1.0))
-
-        btn_clear.bind(on_press=lambda *_: self.clear_drawings())
-        btn_undo.bind(on_press=lambda *_: self.undo_last_line())
-        btn_col.bind(on_press=lambda *_: self.cycle_draw_color())
-        btn_mat.bind(on_press=lambda *_: self.cycle_matrix_mode())
-        btn_flt.bind(on_press=lambda *_: self.cycle_log_filter())
-
-        for b in (btn_clear, btn_undo, btn_col, btn_mat, btn_flt):
-            row_bot.add_widget(b)
-
-        self.add_widget(row_top)
-        self.add_widget(row_bot)
+        for row_spec in button_rows:
+            row = BoxLayout(
+                orientation="horizontal",
+                size_hint_y=None,
+                height=dp(46),
+                spacing=dp(6),
+            )
+            for text, color, callback in row_spec:
+                button = Button(
+                    text=text,
+                    font_size="12sp",
+                    background_normal="",
+                    background_down="",
+                    background_color=color,
+                )
+                button.bind(on_press=lambda _button, action=callback: action())
+                row.add_widget(button)
+            self.main_layout.add_widget(row)
+        self.add_widget(self.main_layout)
 
         self.bind(size=self._on_layout_change, pos=self._on_layout_change)
         self._init_matrix()
@@ -530,21 +554,50 @@ class GhostShellHUD(FloatLayout):
         self.cam_container.clear_widgets()
         if not self.camera_enabled:
             self.camera_widget = None
-            self.cam_status_label = Label(text="KAMERA: KAPALI", font_size="11sp", color=(0.0, 0.8, 0.3, 1.0))
+            self.cam_status_label = Label(
+                text="YEREL KAMERA\nKAMERA dugmesiyle izin ver",
+                font_size="14sp",
+                color=(0.0, 0.8, 0.3, 1.0),
+                halign="center",
+                valign="middle",
+            )
             self.cam_container.add_widget(self.cam_status_label)
             return
         try:
             cam = Camera(index=0, resolution=(640, 480), play=True)
             self.camera_widget = cam
             self.cam_container.add_widget(cam)
+            self.log("Yerel kamera baslatildi.", level="OK")
         except Exception as e:
             self.camera_widget = None
+            self.camera_enabled = False
             self.cam_status_label = Label(
-                text=f"KAMERA YOK\n{str(e)[:28]}",
-                font_size="10sp",
+                text=f"KAMERA BASLATILAMADI\n{str(e)[:100]}",
+                font_size="12sp",
                 color=(0.0, 0.85, 0.3, 1.0),
+                halign="center",
+                valign="middle",
             )
             self.cam_container.add_widget(self.cam_status_label)
+            self.log(f"Kamera baslatma hatasi: {e}", level="WARN")
+
+    def enable_camera(self):
+        if self.camera_widget is not None:
+            return
+        self.camera_enabled = True
+        self._setup_camera()
+
+    def _toggle_camera(self, *_):
+        if self.camera_widget is not None:
+            self.camera_widget.play = False
+            self.camera_widget = None
+            self.camera_enabled = False
+            self._setup_camera()
+            self.log("Yerel kamera kapatildi.", level="INFO")
+            return
+        app = App.get_running_app()
+        if app is not None:
+            app.request_camera_permission()
 
     def _on_layout_change(self, *args):
         self.bg_rect.pos = self.pos
@@ -765,22 +818,33 @@ class GhostShellHUD(FloatLayout):
 class GhostShellApp(App):
     def build(self):
         Window.clearcolor = (0.0, 0.0, 0.0, 1.0)
-        if kivy_platform == "android":
-            try:
-                from android.permissions import Permission, request_permissions
-
-                request_permissions(
-                    [
-                        Permission.CAMERA,
-                        Permission.INTERNET,
-                        Permission.ACCESS_NETWORK_STATE,
-                        Permission.ACCESS_WIFI_STATE,
-                    ]
-                )
-            except Exception:
-                pass
         self.root_hud = GhostShellHUD()
+        if kivy_platform == "android":
+            Clock.schedule_once(lambda _dt: self.request_camera_permission(), 0)
+        else:
+            self.root_hud.enable_camera()
         return self.root_hud
+
+    def request_camera_permission(self):
+        if kivy_platform != "android":
+            self.root_hud.enable_camera()
+            return
+
+        try:
+            from android.permissions import Permission, check_permission, request_permissions
+
+            if check_permission(Permission.CAMERA):
+                self.root_hud.enable_camera()
+                return
+            request_permissions([Permission.CAMERA], self._on_camera_permission)
+        except Exception as exc:
+            self.root_hud.log(f"Kamera izni istenemedi: {exc}", level="WARN")
+
+    def _on_camera_permission(self, _permissions, grants):
+        if grants and all(grants):
+            Clock.schedule_once(lambda _dt: self.root_hud.enable_camera(), 0)
+        else:
+            self.root_hud.log("Kamera izni verilmedi; onizleme kapali.", level="WARN")
 
     def on_stop(self):
         try:
