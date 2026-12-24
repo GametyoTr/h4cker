@@ -41,6 +41,8 @@ jobs:
           export JAVA_HOME="$JAVA_HOME_17_X64"
           export PATH="$JAVA_HOME/bin:$PATH"
           export ANDROIDSDK="$ANDROID_HOME"
+          sudo mkdir -p "$ANDROID_HOME/tools/bin"
+          sudo ln -sf "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "$ANDROID_HOME/tools/bin/sdkmanager"
           buildozer -v android debug
 
       - name: Upload APK artifact
