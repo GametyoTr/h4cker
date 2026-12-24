@@ -1,472 +1,798 @@
 import collections
+import concurrent.futures
+import json
 import os
 import platform
-import queue
 import random
-import shutil
 import socket
 import subprocess
 import threading
 import time
 
-import cv2
-import numpy as np
+from kivy.app import App
+from kivy.clock import Clock
+from kivy.core.clipboard import Clipboard
+from kivy.core.window import Window
+from kivy.graphics import Color, Line, Rectangle
+from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.button import Button
+from kivy.uix.camera import Camera
+from kivy.uix.floatlayout import FloatLayout
+from kivy.uix.label import Label
+from kivy.utils import platform as kivy_platform
 
-try:
-    import mediapipe as mp
-    HAVE_MEDIAPIPE = True
-except ImportError:
-    HAVE_MEDIAPIPE = False
+# Genişletilmiş port listesi (kamera, web, medya, IoT ve ağ servisleri)
+TARGET_PORTS = {
+    21: "FTP",
+    22: "SSH",
+    23: "Telnet",
+    53: "DNS",
+    80: "HTTP",
+    135: "RPC",
+    139: "NetBIOS",
+    443: "HTTPS",
+    445: "SMB",
+    554: "RTSP-CAM",
+    1883: "MQTT",
+    1900: "SSDP/UPnP",
+    3389: "RDP",
+    5000: "UPnP/API",
+    5353: "mDNS",
+    8000: "HTTP-8000",
+    8008: "HTTP-8008",
+    8080: "HTTP-8080",
+    8443: "HTTPS-8443",
+    8899: "CAM-8899",
+    9000: "Stream-9000",
+    37777: "DVR/NVR-37777",
+}
 
-try:
-    import sounddevice as sd
-    HAVE_SOUNDDEVICE = True
-except ImportError:
-    HAVE_SOUNDDEVICE = False
+CAMERA_LIKE_PORTS = {80, 443, 554, 1900, 8000, 8008, 8080, 8443, 8899, 9000, 37777}
 
-# İsteğe bağlı: yalnızca kendi kameran veya açık/kamuya açık test akışı URL'si
-OPEN_STREAM_URL = os.environ.get("GHOSTSHELL_STREAM_URL", "").strip()
+MATRIX_CHARSETS = {
+    "HEX": "0123456789ABCDEF",
+    "BIN": "01",
+    "SYM": "$#@&*+-=<>?/%!~",
+    "MIX": "0123456789ABCDEF$#@&*+-=<>?",
+    "TERM": "0123456789abcdef:/[]{}()_+-*",
+}
 
-log_queue = queue.Queue()
-log_lines = collections.deque(maxlen=18)
-mic_level = 0.0
-scan_results = []  # [(ip, latency_ms, open_ports)]
-scan_in_progress = False
-nearest_ip = None
-nearest_latency_ms = None
-wifi_info_text = "SSID: bilinmiyor"
+PALETTES = [
+    ("GREEN", (0.0, 1.0, 0.35, 1.0), (0.22, 1.0, 0.08, 1.0)),
+    ("CYAN", (0.0, 0.9, 1.0, 1.0), (0.3, 1.0, 1.0, 1.0)),
+    ("AMBER", (1.0, 0.72, 0.0, 1.0), (1.0, 0.88, 0.2, 1.0)),
+]
 
-
-def log(msg):
-    ts = time.strftime("%H:%M:%S")
-    log_queue.put(f"[{ts}] {msg}")
+DRAW_COLORS = [
+    ("NEON-GREEN", (0.22, 1.0, 0.08, 0.92)),
+    ("CYAN", (0.0, 0.95, 1.0, 0.92)),
+    ("LIME", (0.65, 1.0, 0.15, 0.92)),
+    ("AMBER", (1.0, 0.75, 0.05, 0.92)),
+]
 
 
 def get_local_subnet():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    """Cihazın kendi yerel IP'sini ve /24 alt ağ önekini döndürür."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        s.connect(("8.8.8.8", 80))
-        local_ip = s.getsockname()[0]
+        sock.settimeout(1.0)
+        sock.connect(("8.8.8.8", 80))
+        local_ip = sock.getsockname()[0]
     except Exception:
-        local_ip = "127.0.0.1"
+        try:
+            hostname = socket.gethostname()
+            local_ip = socket.gethostbyname(hostname)
+        except Exception:
+            local_ip = "127.0.0.1"
     finally:
-        s.close()
+        try:
+            sock.close()
+        except Exception:
+            pass
+
     parts = local_ip.split(".")
-    if len(parts) == 4:
+    if len(parts) == 4 and all(p.isdigit() for p in parts):
         return local_ip, ".".join(parts[:3])
     return "127.0.0.1", "127.0.0"
 
 
-def detect_wifi_info():
-    """Varsa Termux:API veya sistem araçlarından mevcut ağ/SSID bilgisini alır."""
-    global wifi_info_text
-    if shutil.which("termux-wifi-connectioninfo"):
-        try:
-            res = subprocess.run(
-                ["termux-wifi-connectioninfo"],
-                capture_output=True,
-                text=True,
-                timeout=3.0,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                line = " ".join(res.stdout.split())
-                wifi_info_text = line[:48]
-                log(f"Wi-Fi bilgisi: {wifi_info_text}")
-                return
-        except Exception:
-            pass
-
-    if shutil.which("iwgetid"):
-        try:
-            res = subprocess.run(["iwgetid", "-r"], capture_output=True, text=True, timeout=2.0)
-            ssid = res.stdout.strip()
-            if ssid:
-                wifi_info_text = f"SSID: {ssid}"
-                log(f"Wi-Fi bilgisi: {wifi_info_text}")
-                return
-        except Exception:
-            pass
-
-    wifi_info_text = "SSID: izin/arac yok (yerel /24 aktif)"
-
-
 def ping_host(ip, timeout_ms=250):
-    system = platform.system().lower()
-    if "windows" in system:
-        cmd = ["ping", "-n", "1", "-w", str(timeout_ms), ip]
+    """İşletim sistemi ping komutuyla gecikmeyi (ms) ölçer."""
+    sys_name = platform.system().lower()
+    if "windows" in sys_name:
+        cmd = ["ping", "-n", "1", "-w", str(max(50, int(timeout_ms))), ip]
+        proc_timeout = max(1.0, timeout_ms / 1000.0 + 1.0)
     else:
-        timeout_sec = max(1, (timeout_ms + 999) // 1000)
+        timeout_sec = max(1, (int(timeout_ms) + 999) // 1000)
         cmd = ["ping", "-c", "1", "-W", str(timeout_sec), ip]
+        proc_timeout = float(timeout_sec) + 1.2
+
     try:
-        start = time.time()
+        start = time.monotonic()
         res = subprocess.run(
             cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=1.5,
+            timeout=proc_timeout,
         )
-        elapsed = (time.time() - start) * 1000.0
+        elapsed_ms = (time.monotonic() - start) * 1000.0
         if res.returncode == 0:
-            return elapsed
+            return round(elapsed_ms, 1)
     except Exception:
         pass
     return None
 
 
-CAMERA_PORTS = {
-    554: "RTSP",
-    80: "HTTP",
-    8080: "HTTP-alt",
-    8000: "HTTP-8000",
-    37777: "Dahua",
-    8899: "Hikvision",
-}
-
-
-def check_port(ip, port, timeout=0.25):
+def check_port(ip, port, timeout=0.22):
+    """Belirtilen IP ve TCP portunun açık olup olmadığını kontrol eder."""
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.settimeout(timeout)
-            return sock.connect_ex((ip, port)) == 0
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            return s.connect_ex((ip, port)) == 0
     except Exception:
         return False
 
 
-def scan_network_thread():
-    global scan_in_progress, scan_results, nearest_ip, nearest_latency_ms
-    scan_in_progress = True
-    scan_results = []
-    try:
-        detect_wifi_info()
-        local_ip, prefix = get_local_subnet()
-        log(f"Yerel ag: {prefix}.0/24 (IP: {local_ip})")
+def scan_host_ports(ip, ports=None, timeout=0.2):
+    """Tek bir cihaz için açık portları ve açıklamalarını döndürür."""
+    port_map = ports or TARGET_PORTS
+    open_list = []
+    for port, label in port_map.items():
+        if check_port(ip, port, timeout=timeout):
+            open_list.append((port, label))
+    return open_list
 
+
+class GhostShellController:
+    """Ağ tarama, istatistik, geçmiş ve raporlama durumunu yönetir."""
+
+    def __init__(self, log_fn, ui_update_fn):
+        self.log = log_fn
+        self.ui_update = ui_update_fn
+        self.lock = threading.Lock()
+
+        self.scanning = False
+        self.cancel_requested = False
+        self.progress = 0.0  # 0.0 - 1.0
+        self.scanned_count = 0
+        self.total_hosts = 254
+        self.auto_rescan = False
+        self.ping_timeout_ms = 220
+        self.port_timeout_sec = 0.20
+        self.latency_warn_ms = 120.0
+        self.max_workers = 24
+
+        self.local_ip, self.subnet_prefix = get_local_subnet()
+        self.gateway_guess = f"{self.subnet_prefix}.1"
+        self.gateway_alive = None
+
+        self.active_hosts = []  # list of dict: ip, latency, ports, cam_ports
+        self.nearest_host = None
+        self.second_nearest_host = None
+        self.avg_latency_ms = None
+        self.min_latency_ms = None
+        self.max_latency_ms = None
+        self.last_scan_duration_sec = 0.0
+        self.scan_history = collections.deque(maxlen=10)
+        self.last_report_path = None
+
+    def refresh_network_identity(self):
+        ip, prefix = get_local_subnet()
+        changed = (ip != self.local_ip) or (prefix != self.subnet_prefix)
+        self.local_ip = ip
+        self.subnet_prefix = prefix
+        self.gateway_guess = f"{prefix}.1"
+        if changed:
+            self.log(f"Ag kimligi guncellendi: {ip} ({prefix}.0/24)", level="WARN")
+        return changed
+
+    def toggle_auto_rescan(self):
+        self.auto_rescan = not self.auto_rescan
+        state = "ACIK" if self.auto_rescan else "KAPALI"
+        self.log(f"Otomatik tekrar tarama: {state}")
+        return self.auto_rescan
+
+    def cycle_ping_timeout(self):
+        presets = [150, 220, 400, 700]
+        idx = (presets.index(self.ping_timeout_ms) + 1) % len(presets) if self.ping_timeout_ms in presets else 0
+        self.ping_timeout_ms = presets[idx]
+        self.log(f"Ping zaman asimi: {self.ping_timeout_ms}ms")
+
+    def cycle_latency_threshold(self):
+        presets = [60.0, 120.0, 250.0]
+        idx = (presets.index(self.latency_warn_ms) + 1) % len(presets) if self.latency_warn_ms in presets else 0
+        self.latency_warn_ms = presets[idx]
+        self.log(f"Gecikme uyari esigi: {self.latency_warn_ms:.0f}ms")
+
+    def start_scan(self, start_octet=1, end_octet=254):
+        with self.lock:
+            if self.scanning:
+                self.log("Tarama zaten devam ediyor.", level="WARN")
+                return False
+            self.scanning = True
+            self.cancel_requested = False
+            self.progress = 0.0
+            self.scanned_count = 0
+
+        s_oct = max(1, min(254, int(start_octet)))
+        e_oct = max(s_oct, min(254, int(end_octet)))
+        self.total_hosts = e_oct - s_oct + 1
+
+        self.refresh_network_identity()
+        self.log(
+            f"Yerel /24 tarama basladi: {self.subnet_prefix}.{s_oct}-{e_oct} (timeout={self.ping_timeout_ms}ms)",
+            level="SCAN",
+        )
+        threading.Thread(target=self._scan_worker, args=(s_oct, e_oct), daemon=True).start()
+        return True
+
+    def stop_scan(self):
+        with self.lock:
+            if self.scanning:
+                self.cancel_requested = True
+                self.log("Tarama iptal istegi gonderildi...", level="WARN")
+
+    def probe_single_ip(self, ip):
+        """Tek bir yerel IP için ping ve port kontrolü yapar."""
+        def _worker():
+            lat = ping_host(ip, timeout_ms=self.ping_timeout_ms)
+            if lat is None:
+                self.log(f"Hedef {ip} ping yaniti vermedi.", level="WARN")
+                return
+            ports = scan_host_ports(ip, timeout=self.port_timeout_sec)
+            p_nums = [p for p, _ in ports]
+            self.log(f"Probe {ip}: {lat:.1f}ms | Acik portlar: {p_nums or 'yok'}", level="OK")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _probe_one_host(self, ip):
+        if self.cancel_requested:
+            return None
+        lat = ping_host(ip, timeout_ms=self.ping_timeout_ms)
+        if lat is None or self.cancel_requested:
+            return None
+        ports = scan_host_ports(ip, timeout=self.port_timeout_sec)
+        cam_ports = [p for p, _ in ports if p in CAMERA_LIKE_PORTS]
+        return {
+            "ip": ip,
+            "latency": lat,
+            "ports": ports,
+            "cam_ports": cam_ports,
+        }
+
+    def _scan_worker(self, start_octet, end_octet):
+        t0 = time.monotonic()
         found = []
-        for i in range(1, 255):
-            ip = f"{prefix}.{i}"
-            lat = ping_host(ip, timeout_ms=200)
-            if lat is not None:
-                open_ports = [p for p, _ in CAMERA_PORTS.items() if check_port(ip, p, timeout=0.2)]
-                found.append((ip, lat, open_ports))
-                tag = f" portlar={open_ports}" if open_ports else ""
-                log(f"Aktif: {ip} ({lat:.1f}ms){tag}")
-
-        scan_results = found
-        if found:
-            found.sort(key=lambda x: x[1])
-            nearest_ip = found[0][0]
-            nearest_latency_ms = found[0][1]
-            log(f"En yakin (dusuk gecikme): {nearest_ip} ({nearest_latency_ms:.1f}ms)")
-        else:
-            nearest_ip = None
-            nearest_latency_ms = None
-            log("Aktif cihaz bulunamadi.")
-    except Exception as e:
-        log(f"Tarama hatasi: {e}")
-    finally:
-        scan_in_progress = False
-
-
-def start_scan():
-    if not scan_in_progress:
-        threading.Thread(target=scan_network_thread, daemon=True).start()
-        log("Ag taramasi baslatildi...")
-    else:
-        log("Tarama zaten devam ediyor.")
-
-
-def try_open_configured_stream(url):
-    """Yalnızca kullanıcının açıkça tanımladığı açık/yerel akış URL'sini test eder."""
-    if not url:
-        log("GHOSTSHELL_STREAM_URL ayarlanmamis (acik/yerel akis URL'si verilebilir).")
-        return None
-    try:
-        cap = cv2.VideoCapture(url)
-        if cap.isOpened():
-            ret, frame = cap.read()
-            if ret and frame is not None:
-                log(f"Acik akis baglantisi basarili: {url}")
-                return cap
-        cap.release()
-        log(f"Akis okunamadi: {url}")
-    except Exception as e:
-        log(f"Akis hatasi: {e}")
-    return None
-
-
-def start_mic_stream():
-    if not HAVE_SOUNDDEVICE:
-        log("sounddevice yok -> mikrofon pasif")
-        return
-
-    def callback(indata, frames, time_info, status):
-        global mic_level
-        vol = float(np.linalg.norm(indata) / len(indata)) if len(indata) else 0.0
-        mic_level = min(1.0, vol * 20.0)
-        if mic_level > 0.55 and random.random() < 0.15:
-            log(f"Ses algilandi ({mic_level:.2f})")
-
-    try:
-        stream = sd.InputStream(callback=callback, channels=1, samplerate=16000, blocksize=1024)
-        stream.start()
-        log("Mikrofon aktif")
-    except Exception as e:
-        log(f"Mikrofon acilamadi: {e}")
-
-
-class CameraSource:
-    def __init__(self, width=640, height=480, min_interval=0.7):
-        self.width = width
-        self.height = height
-        self.min_interval = min_interval
-        self.last_capture = 0.0
-        self.last_frame = None
-        self.has_termux_cam = shutil.which("termux-camera-photo") is not None
-        self.stream_cap = try_open_configured_stream(OPEN_STREAM_URL)
-        tmp_dir = "/data/data/com.termux/files/usr/tmp"
-        if not os.path.isdir(tmp_dir):
-            tmp_dir = "/tmp"
-        os.makedirs(tmp_dir, exist_ok=True)
-        self.temp_path = os.path.join(tmp_dir, "ghostshell_frame.jpg")
-
-    def _fallback_frame(self):
-        img = np.zeros((self.height, self.width, 3), dtype=np.uint8)
-        cv2.putText(
-            img,
-            "YEREL / SANAL GORUNTU",
-            (24, self.height // 2 - 10),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
-            (0, 220, 80),
-            2,
-            cv2.LINE_AA,
-        )
-        cv2.putText(
-            img,
-            "termux-api veya GHOSTSHELL_STREAM_URL",
-            (24, self.height // 2 + 22),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.45,
-            (0, 160, 60),
-            1,
-            cv2.LINE_AA,
-        )
-        return img
-
-    def read(self):
-        if self.stream_cap is not None and self.stream_cap.isOpened():
-            ret, frame = self.stream_cap.read()
-            if ret and frame is not None:
-                return True, cv2.resize(frame, (self.width, self.height))
-
-        now = time.time()
-        if self.last_frame is not None and (now - self.last_capture) < self.min_interval:
-            return True, self.last_frame.copy()
-
-        self.last_capture = now
-        if self.has_termux_cam:
-            try:
-                if os.path.exists(self.temp_path):
-                    os.remove(self.temp_path)
-            except OSError:
-                pass
-
-            try:
-                res = subprocess.run(
-                    ["termux-camera-photo", "-c", "0", self.temp_path],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5.0,
-                )
-                if res.returncode == 0 and os.path.exists(self.temp_path):
-                    img = cv2.imread(self.temp_path)
-                    if img is not None and img.size > 0:
-                        resized = cv2.resize(img, (self.width, self.height))
-                        self.last_frame = resized
-                        return True, resized.copy()
-            except Exception:
-                pass
-
-        frame = self._fallback_frame()
-        self.last_frame = frame
-        return True, frame.copy()
-
-    def release(self):
-        if self.stream_cap is not None:
-            try:
-                self.stream_cap.release()
-            except Exception:
-                pass
+        gw_lat = None
         try:
-            if os.path.exists(self.temp_path):
-                os.remove(self.temp_path)
-        except OSError:
+            gw_lat = ping_host(self.gateway_guess, timeout_ms=self.ping_timeout_ms)
+            self.gateway_alive = gw_lat is not None
+
+            ips = [f"{self.subnet_prefix}.{i}" for i in range(start_octet, end_octet + 1)]
+            total = max(1, len(ips))
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                future_to_ip = {pool.submit(self._probe_one_host, ip): ip for ip in ips}
+                done_cnt = 0
+                for fut in concurrent.futures.as_completed(future_to_ip):
+                    done_cnt += 1
+                    self.scanned_count = done_cnt
+                    self.progress = min(1.0, done_cnt / total)
+
+                    if self.cancel_requested:
+                        break
+
+                    try:
+                        item = fut.result()
+                    except Exception:
+                        item = None
+
+                    if item is not None:
+                        found.append(item)
+                        p_str = ",".join(f"{p}({lbl})" for p, lbl in item["ports"]) if item["ports"] else "yok"
+                        warn_tag = " [GECIKME!]" if item["latency"] > self.latency_warn_ms else ""
+                        cam_tag = f" [MEDYA/WEB:{item['cam_ports']}]" if item["cam_ports"] else ""
+                        self.log(f"{item['ip']} -> {item['latency']:.1f}ms | {p_str}{cam_tag}{warn_tag}", level="OK")
+
+            found.sort(key=lambda x: x["latency"])
+            latencies = [x["latency"] for x in found]
+
+            self.active_hosts = found
+            self.nearest_host = found[0] if len(found) >= 1 else None
+            self.second_nearest_host = found[1] if len(found) >= 2 else None
+            self.min_latency_ms = min(latencies) if latencies else None
+            self.max_latency_ms = max(latencies) if latencies else None
+            self.avg_latency_ms = round(sum(latencies) / len(latencies), 1) if latencies else None
+            self.last_scan_duration_sec = round(time.monotonic() - t0, 2)
+
+            summary = {
+                "time": time.strftime("%H:%M:%S"),
+                "subnet": f"{self.subnet_prefix}.0/24",
+                "active": len(found),
+                "nearest": self.nearest_host["ip"] if self.nearest_host else None,
+                "nearest_ms": self.nearest_host["latency"] if self.nearest_host else None,
+                "duration": self.last_scan_duration_sec,
+            }
+            self.scan_history.append(summary)
+
+            if self.cancel_requested:
+                self.log(f"Tarama durduruldu ({len(found)} aktif cihaz, {self.last_scan_duration_sec}s).", level="WARN")
+            elif self.nearest_host:
+                nh = self.nearest_host
+                self.log(
+                    f"En yakin cihaz: {nh['ip']} ({nh['latency']:.1f}ms) | Aktif: {len(found)} | Sure: {self.last_scan_duration_sec}s",
+                    level="OK",
+                )
+            else:
+                self.log(f"Aktif cihaz bulunamadi ({self.last_scan_duration_sec}s).", level="WARN")
+
+        except Exception as e:
+            self.log(f"Tarama hatasi: {e}", level="WARN")
+        finally:
+            with self.lock:
+                self.scanning = False
+                self.cancel_requested = False
+            self.ui_update()
+
+    def export_report(self):
+        """Son tarama sonuçlarını JSON dosyasına yazar."""
+        payload = {
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "local_ip": self.local_ip,
+            "subnet": f"{self.subnet_prefix}.0/24",
+            "gateway": self.gateway_guess,
+            "gateway_alive": self.gateway_alive,
+            "nearest_host": self.nearest_host,
+            "second_nearest_host": self.second_nearest_host,
+            "stats": {
+                "active_count": len(self.active_hosts),
+                "min_latency_ms": self.min_latency_ms,
+                "avg_latency_ms": self.avg_latency_ms,
+                "max_latency_ms": self.max_latency_ms,
+                "duration_sec": self.last_scan_duration_sec,
+            },
+            "active_hosts": self.active_hosts,
+            "history": list(self.scan_history),
+        }
+        base_dir = "/sdcard/Download" if os.path.isdir("/sdcard/Download") else os.getcwd()
+        out_path = os.path.join(base_dir, f"ghostshell_scan_{int(time.time())}.json")
+        try:
+            with open(out_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, ensure_ascii=False)
+            self.last_report_path = out_path
+            self.log(f"Rapor kaydedildi: {os.path.basename(out_path)}", level="OK")
+            return out_path
+        except Exception as e:
+            self.log(f"Rapor kayit hatasi: {e}", level="WARN")
+            return None
+
+
+class GhostShellHUD(FloatLayout):
+    """Kivy terminal HUD, Matrix yağmuru, kamera penceresi, çizim ve log paneli."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.start_time = time.monotonic()
+        self.fps_estimate = 0.0
+        self._fps_frames = 0
+        self._fps_last_t = time.monotonic()
+
+        # Görsel ve etkileşim ayarları
+        self.palette_idx = 0
+        self.draw_color_idx = 0
+        self.draw_width = 2.5
+        self.drawing_enabled = True
+        self.matrix_enabled = True
+        self.scanlines_enabled = True
+        self.hud_brackets_enabled = True
+        self.camera_enabled = True
+        self.log_filter = "ALL"  # ALL | OK | WARN | SCAN
+
+        self.charset_keys = list(MATRIX_CHARSETS.keys())
+        self.charset_idx = 3  # MIX
+        self.font_size = 20
+        self.drop_speed = 1.0
+        self.matrix_alpha = 0.32
+        self.cols = 0
+        self.drops = []
+        self.matrix_labels = []
+
+        self.draw_lines = []
+        self.current_line = None
+
+        self.log_entries = collections.deque(maxlen=120)
+        self.visible_log_count = 13
+
+        self.controller = GhostShellController(self.log, self.sync_status_labels)
+
+        # Arka plan ve tarama çizgileri
+        with self.canvas.before:
+            Color(0.0, 0.0, 0.0, 1.0)
+            self.bg_rect = Rectangle(pos=self.pos, size=self.size)
+
+            Color(0.0, 1.0, 0.35, 0.06)
+            self.scanline_rects = []
+
+        # HUD çerçeve çizgileri
+        with self.canvas:
+            self.hud_color = Color(0.0, 1.0, 0.35, 0.55)
+            self.hud_lines = []
+
+        # Sol üst kamera paneli
+        self.cam_container = BoxLayout(
+            size_hint=(0.30, 0.22),
+            pos_hint={"x": 0.02, "top": 0.94},
+        )
+        self.camera_widget = None
+        self.cam_status_label = None
+        self._setup_camera()
+        self.add_widget(self.cam_container)
+
+        # Üst başlık ve durum bilgileri
+        self.title_label = Label(
+            text="GHOSTSHELL // HUD",
+            font_size="20sp",
+            bold=True,
+            color=(0.22, 1.0, 0.08, 1.0),
+            size_hint=(0.45, 0.05),
+            pos_hint={"center_x": 0.52, "top": 0.985},
+        )
+        self.add_widget(self.title_label)
+
+        self.nearest_label = Label(
+            text="EN YAKIN: -- | AG: --",
+            font_size="12sp",
+            color=(0.0, 1.0, 0.35, 1.0),
+            size_hint=(0.48, 0.045),
+            pos_hint={"center_x": 0.52, "top": 0.94},
+        )
+        self.add_widget(self.nearest_label)
+
+        self.stats_label = Label(
+            text="AKTIF: 0 | AVG: -- | FPS: 0",
+            font_size="11sp",
+            color=(0.0, 0.85, 0.3, 0.95),
+            size_hint=(0.48, 0.04),
+            pos_hint={"center_x": 0.52, "top": 0.895},
+        )
+        self.add_widget(self.stats_label)
+
+        # Sağ üst kayan log paneli
+        self.log_label = Label(
+            text="",
+            font_size="11sp",
+            color=(0.0, 1.0, 0.35, 1.0),
+            halign="left",
+            valign="top",
+            size_hint=(0.48, 0.44),
+            pos_hint={"right": 0.98, "top": 0.96},
+        )
+        self.log_label.bind(size=lambda inst, val: setattr(inst, "text_size", val))
+        self.add_widget(self.log_label)
+
+        # Alt kontrol satırları (2 satır kompakt buton)
+        row_top = BoxLayout(
+            size_hint=(0.96, 0.06),
+            pos_hint={"x": 0.02, "y": 0.095},
+            spacing=5,
+        )
+        row_bot = BoxLayout(
+            size_hint=(0.96, 0.06),
+            pos_hint={"x": 0.02, "y": 0.025},
+            spacing=5,
+        )
+
+        btn_scan = Button(text="TARA", font_size="11sp", background_color=(0.0, 0.45, 0.18, 1.0))
+        btn_stop = Button(text="DURDUR", font_size="11sp", background_color=(0.45, 0.15, 0.05, 1.0))
+        btn_gw = Button(text="GW PROBE", font_size="11sp", background_color=(0.0, 0.32, 0.25, 1.0))
+        btn_rep = Button(text="RAPOR", font_size="11sp", background_color=(0.0, 0.35, 0.2, 1.0))
+        btn_auto = Button(text="OTO-TARA", font_size="11sp", background_color=(0.0, 0.28, 0.15, 1.0))
+
+        btn_scan.bind(on_press=lambda *_: self.controller.start_scan())
+        btn_stop.bind(on_press=lambda *_: self.controller.stop_scan())
+        btn_gw.bind(on_press=lambda *_: self.controller.probe_single_ip(self.controller.gateway_guess))
+        btn_rep.bind(on_press=lambda *_: self._copy_and_save_report())
+        btn_auto.bind(on_press=lambda *_: self.controller.toggle_auto_rescan())
+
+        for b in (btn_scan, btn_stop, btn_gw, btn_rep, btn_auto):
+            row_top.add_widget(b)
+
+        btn_clear = Button(text="SIL", font_size="11sp", background_color=(0.35, 0.1, 0.1, 1.0))
+        btn_undo = Button(text="GERI AL", font_size="11sp", background_color=(0.2, 0.25, 0.1, 1.0))
+        btn_col = Button(text="RENK", font_size="11sp", background_color=(0.0, 0.35, 0.18, 1.0))
+        btn_mat = Button(text="MATRIX", font_size="11sp", background_color=(0.0, 0.35, 0.18, 1.0))
+        btn_flt = Button(text="LOG-FILTRE", font_size="11sp", background_color=(0.0, 0.28, 0.22, 1.0))
+
+        btn_clear.bind(on_press=lambda *_: self.clear_drawings())
+        btn_undo.bind(on_press=lambda *_: self.undo_last_line())
+        btn_col.bind(on_press=lambda *_: self.cycle_draw_color())
+        btn_mat.bind(on_press=lambda *_: self.cycle_matrix_mode())
+        btn_flt.bind(on_press=lambda *_: self.cycle_log_filter())
+
+        for b in (btn_clear, btn_undo, btn_col, btn_mat, btn_flt):
+            row_bot.add_widget(b)
+
+        self.add_widget(row_top)
+        self.add_widget(row_bot)
+
+        self.bind(size=self._on_layout_change, pos=self._on_layout_change)
+        self._init_matrix()
+        self._rebuild_scanlines()
+        self._rebuild_hud_brackets()
+
+        self.log(f"GHOSTSHELL hazir | IP: {self.controller.local_ip} | Alt ag: {self.controller.subnet_prefix}.0/24", level="OK")
+        self.log("Ekrana dokunarak cizim yapabilir veya TARA ile yerel agi tarayabilirsin.", level="INFO")
+
+        Clock.schedule_interval(self._tick_ui, 1.0 / 20.0)
+        Clock.schedule_interval(self._periodic_maintenance, 5.0)
+
+    def _setup_camera(self):
+        self.cam_container.clear_widgets()
+        if not self.camera_enabled:
+            self.camera_widget = None
+            self.cam_status_label = Label(text="KAMERA: KAPALI", font_size="11sp", color=(0.0, 0.8, 0.3, 1.0))
+            self.cam_container.add_widget(self.cam_status_label)
+            return
+        try:
+            cam = Camera(index=0, resolution=(640, 480), play=True)
+            self.camera_widget = cam
+            self.cam_container.add_widget(cam)
+        except Exception as e:
+            self.camera_widget = None
+            self.cam_status_label = Label(
+                text=f"KAMERA YOK\n{str(e)[:28]}",
+                font_size="10sp",
+                color=(0.0, 0.85, 0.3, 1.0),
+            )
+            self.cam_container.add_widget(self.cam_status_label)
+
+    def _on_layout_change(self, *args):
+        self.bg_rect.pos = self.pos
+        self.bg_rect.size = self.size
+        self._init_matrix()
+        self._rebuild_scanlines()
+        self._rebuild_hud_brackets()
+
+    def _rebuild_scanlines(self):
+        with self.canvas.before:
+            for r in self.scanline_rects:
+                self.canvas.before.remove(r)
+            self.scanline_rects.clear()
+            if not self.scanlines_enabled:
+                return
+            Color(0.0, 1.0, 0.35, 0.05)
+            h = int(self.height)
+            w = int(self.width)
+            for y in range(0, h, 14):
+                self.scanline_rects.append(Rectangle(pos=(0, y), size=(w, 2)))
+
+    def _rebuild_hud_brackets(self):
+        with self.canvas:
+            for ln in self.hud_lines:
+                self.canvas.remove(ln)
+            self.hud_lines.clear()
+            if not self.hud_brackets_enabled:
+                return
+            w = float(self.width)
+            h = float(self.height)
+            pad = 10.0
+            arm = 24.0
+            self.hud_color.rgba = (0.0, 1.0, 0.35, 0.55)
+            corners = [
+                [(pad, h - pad - arm), (pad, h - pad), (pad + arm, h - pad)],
+                [(w - pad - arm, h - pad), (w - pad, h - pad), (w - pad, h - pad - arm)],
+                [(pad, pad + arm), (pad, pad), (pad + arm, pad)],
+                [(w - pad - arm, pad), (w - pad, pad), (w - pad, pad + arm)],
+            ]
+            for pts in corners:
+                self.hud_lines.append(Line(points=pts, width=1.4))
+
+    def _init_matrix(self):
+        w = max(1, int(self.width))
+        h = max(1, int(self.height))
+        self.cols = max(1, w // self.font_size)
+        max_rows = max(1, h // self.font_size)
+        self.drops = [random.randint(0, max_rows) for _ in range(self.cols)]
+
+    def log(self, msg, level="INFO"):
+        ts = time.strftime("%H:%M:%S")
+        entry = (level, f"[{ts}][{level}] {msg}")
+        self.log_entries.append(entry)
+        Clock.schedule_once(lambda *_: self._refresh_log_label(), 0)
+
+    def _refresh_log_label(self):
+        if self.log_filter == "ALL":
+            filtered = [txt for _, txt in self.log_entries]
+        else:
+            filtered = [txt for lvl, txt in self.log_entries if lvl == self.log_filter or lvl == "OK"]
+        shown = filtered[-self.visible_log_count :]
+        self.log_label.text = "\n".join(shown)
+
+    def cycle_log_filter(self):
+        order = ["ALL", "OK", "WARN", "SCAN"]
+        idx = (order.index(self.log_filter) + 1) % len(order)
+        self.log_filter = order[idx]
+        self._refresh_log_label()
+        self.log(f"Log filtresi: {self.log_filter}", level="INFO")
+
+    def sync_status_labels(self):
+        Clock.schedule_once(lambda *_: self._apply_status_labels(), 0)
+
+    def _apply_status_labels(self):
+        c = self.controller
+        if c.nearest_host:
+            nh = c.nearest_host
+            self.nearest_label.text = f"EN YAKIN: {nh['ip']} ({nh['latency']:.1f}ms) | {c.subnet_prefix}.0/24"
+        else:
+            pct = int(c.progress * 100) if c.scanning else 0
+            state = f"TARANIYOR %{pct}" if c.scanning else "BEKLEMEDE"
+            self.nearest_label.text = f"EN YAKIN: -- | {c.subnet_prefix}.0/24 ({state})"
+
+        avg_str = f"{c.avg_latency_ms:.1f}ms" if c.avg_latency_ms is not None else "--"
+        self.stats_label.text = f"AKTIF: {len(c.active_hosts)} | AVG: {avg_str} | FPS: {self.fps_estimate:.0f}"
+
+    def _copy_and_save_report(self):
+        path = self.controller.export_report()
+        lines = [txt for _, txt in list(self.log_entries)[-20:]]
+        try:
+            Clipboard.copy("\n".join(lines))
+            self.log("Son 20 log panoya kopyalandi.", level="OK")
+        except Exception:
+            pass
+        if path:
+            self.log(f"JSON rapor yolu: {path}", level="INFO")
+
+    # --- Dokunmatik çizim işlemleri ---
+    def on_touch_down(self, touch):
+        if super().on_touch_down(touch):
+            return True
+        if not self.drawing_enabled:
+            return False
+        # Alt buton alanına dokunulurken çizim başlatma
+        if touch.y < self.height * 0.17:
+            return False
+        _, rgba = DRAW_COLORS[self.draw_color_idx]
+        with self.canvas:
+            Color(*rgba)
+            self.current_line = Line(points=[touch.x, touch.y], width=self.draw_width)
+            self.draw_lines.append(self.current_line)
+        return True
+
+    def on_touch_move(self, touch):
+        if self.current_line is not None:
+            self.current_line.points += [touch.x, touch.y]
+            return True
+        return super().on_touch_move(touch)
+
+    def on_touch_up(self, touch):
+        self.current_line = None
+        return super().on_touch_up(touch)
+
+    def clear_drawings(self):
+        for ln in self.draw_lines:
+            try:
+                self.canvas.remove(ln)
+            except Exception:
+                pass
+        self.draw_lines.clear()
+        self.current_line = None
+        self.log("Cizim katmani temizlendi.", level="INFO")
+
+    def undo_last_line(self):
+        if not self.draw_lines:
+            self.log("Geri alinacak cizgi yok.", level="WARN")
+            return
+        last = self.draw_lines.pop()
+        try:
+            self.canvas.remove(last)
+        except Exception:
+            pass
+        self.log("Son cizgi geri alindi.", level="INFO")
+
+    def cycle_draw_color(self):
+        self.draw_color_idx = (self.draw_color_idx + 1) % len(DRAW_COLORS)
+        name, _ = DRAW_COLORS[self.draw_color_idx]
+        self.log(f"Cizim rengi: {name}", level="INFO")
+
+    def cycle_matrix_mode(self):
+        # Karakter seti ve aktiflik arasında geçiş yapar
+        if not self.matrix_enabled:
+            self.matrix_enabled = True
+            self.charset_idx = 0
+        else:
+            if self.charset_idx + 1 < len(self.charset_keys):
+                self.charset_idx += 1
+            else:
+                self.matrix_enabled = False
+        key = self.charset_keys[self.charset_idx]
+        state = f"ACIK ({key})" if self.matrix_enabled else "KAPALI"
+        self.log(f"Matrix yagmuru: {state}", level="INFO")
+
+    def _periodic_maintenance(self, dt):
+        self.controller.refresh_network_identity()
+        if self.controller.auto_rescan and not self.controller.scanning:
+            self.controller.start_scan()
+
+    def _tick_ui(self, dt):
+        # FPS hesaplama
+        self._fps_frames += 1
+        now = time.monotonic()
+        elapsed = now - self._fps_last_t
+        if elapsed >= 0.8:
+            self.fps_estimate = self._fps_frames / elapsed
+            self._fps_frames = 0
+            self._fps_last_t = now
+            self._apply_status_labels()
+
+        # Eski Matrix karakter label'larını temizle
+        for lbl in self.matrix_labels:
+            try:
+                self.remove_widget(lbl)
+            except Exception:
+                pass
+        self.matrix_labels.clear()
+
+        if not self.matrix_enabled or self.cols <= 0:
+            return
+
+        h = max(1, int(self.height))
+        rows = max(1, h // self.font_size)
+        charset = MATRIX_CHARSETS[self.charset_keys[self.charset_idx]]
+
+        for col in range(self.cols):
+            row = int(self.drops[col])
+            x = col * self.font_size
+            y = h - (row * self.font_size)
+
+            # Sağ üst log ve alt buton alanlarında yoğun kalabalığı azalt
+            if 0 <= y <= h and not (x > self.width * 0.52 and y > self.height * 0.52):
+                lbl = Label(
+                    text=random.choice(charset),
+                    font_size=f"{max(10, self.font_size - 5)}sp",
+                    color=(0.0, 1.0, 0.35, self.matrix_alpha),
+                    size_hint=(None, None),
+                    size=(self.font_size, self.font_size),
+                    pos=(x, y),
+                )
+                self.add_widget(lbl)
+                self.matrix_labels.append(lbl)
+
+            self.drops[col] += self.drop_speed
+            if self.drops[col] > rows and random.random() > 0.96:
+                self.drops[col] = 0.0
+
+
+class GhostShellApp(App):
+    def build(self):
+        Window.clearcolor = (0.0, 0.0, 0.0, 1.0)
+        if kivy_platform == "android":
+            try:
+                from android.permissions import Permission, request_permissions
+
+                request_permissions(
+                    [
+                        Permission.CAMERA,
+                        Permission.INTERNET,
+                        Permission.ACCESS_NETWORK_STATE,
+                        Permission.ACCESS_WIFI_STATE,
+                    ]
+                )
+            except Exception:
+                pass
+        self.root_hud = GhostShellHUD()
+        return self.root_hud
+
+    def on_stop(self):
+        try:
+            self.root_hud.controller.stop_scan()
+        except Exception:
+            pass
+        try:
+            if getattr(self.root_hud, "camera_widget", None) is not None:
+                self.root_hud.camera_widget.play = False
+        except Exception:
             pass
 
 
-class MatrixRain:
-    def __init__(self, w, h, font_size=16):
-        self.w = max(64, w)
-        self.h = max(64, h)
-        self.font_size = font_size
-        self.cols = max(1, self.w // font_size)
-        self.drops = [random.randint(0, max(1, self.h // font_size)) for _ in range(self.cols)]
-        self.chars = "0123456789ABCDEF$#@&*+-=<>?"
-
-    def resize(self, w, h):
-        self.w = max(64, w)
-        self.h = max(64, h)
-        self.cols = max(1, self.w // self.font_size)
-        self.drops = [random.randint(0, max(1, self.h // font_size)) for _ in range(self.cols)]
-
-    def render(self, canvas):
-        overlay = np.zeros_like(canvas)
-        for i in range(self.cols):
-            ch = random.choice(self.chars)
-            x = i * self.font_size
-            y = self.drops[i] * self.font_size
-            if 0 <= y < self.h:
-                cv2.putText(overlay, ch, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 90), 1, cv2.LINE_AA)
-            self.drops[i] += 1
-            if y > self.h and random.random() > 0.975:
-                self.drops[i] = 0
-        canvas[:] = cv2.addWeighted(canvas, 0.85, overlay, 1.0, 0)
-
-
-def main():
-    local_ip, prefix = get_local_subnet()
-    log("GHOSTSHELL baslatiliyor...")
-    log(f"Yerel IP: {local_ip} | Ag: {prefix}.0/24")
-    detect_wifi_info()
-
-    w, h = 640, 480
-    cam = CameraSource(width=w, height=h, min_interval=0.7)
-    rain = MatrixRain(w, h)
-    draw_layer = np.zeros((h, w, 3), dtype=np.uint8)
-
-    hands = None
-    if HAVE_MEDIAPIPE:
-        try:
-            mp_hands = mp.solutions.hands
-            hands = mp_hands.Hands(max_num_hands=1, min_detection_confidence=0.6, min_tracking_confidence=0.5)
-            log("MediaPipe el takibi aktif")
-        except Exception as e:
-            log(f"MediaPipe baslatilamadi: {e}")
-
-    start_mic_stream()
-    prev_finger = None
-
-    gui_available = False
-    window_name = "GHOSTSHELL"
-    if os.environ.get("QT_QPA_PLATFORM") != "offscreen" or os.environ.get("DISPLAY"):
-        try:
-            cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
-            gui_available = True
-        except Exception as e:
-            log(f"GUI yok, headless mod: {e}")
-
-    log("[s] tara | [c] temizle | [q] cikis")
-
-    try:
-        while True:
-            ret, frame = cam.read()
-            if not ret or frame is None:
-                time.sleep(0.1)
-                continue
-
-            frame = cv2.flip(frame, 1)
-            fh, fw = frame.shape[:2]
-            if (fw, fh) != (w, h):
-                w, h = fw, fh
-                rain.resize(w, h)
-                draw_layer = np.zeros((h, w, 3), dtype=np.uint8)
-
-            canvas = np.zeros((h, w, 3), dtype=np.uint8)
-            rain.render(canvas)
-
-            cam_w = max(80, w // 4)
-            cam_h = max(60, h // 4)
-            cam_small = cv2.resize(frame, (cam_w, cam_h))
-            green_tint = np.zeros_like(cam_small)
-            green_tint[:, :, 1] = cam_small[:, :, 1]
-            canvas[10 : 10 + cam_h, 10 : 10 + cam_w] = green_tint
-            cv2.rectangle(canvas, (10, 10), (10 + cam_w, 10 + cam_h), (0, 255, 90), 1)
-
-            if hands is not None:
-                try:
-                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    res = hands.process(rgb)
-                    if res.multi_hand_landmarks:
-                        for lm in res.multi_hand_landmarks:
-                            tip = lm.landmark[8]
-                            fx, fy = int(tip.x * w), int(tip.y * h)
-                            cv2.circle(canvas, (fx, fy), 8, (57, 255, 20), -1)
-                            if prev_finger is not None:
-                                cv2.line(draw_layer, prev_finger, (fx, fy), (57, 255, 20), 3)
-                            prev_finger = (fx, fy)
-                    else:
-                        prev_finger = None
-                except Exception:
-                    prev_finger = None
-                draw_layer = (draw_layer * 0.985).astype(np.uint8)
-                canvas = cv2.add(canvas, draw_layer)
-
-            bar_w = int(200 * mic_level)
-            cv2.rectangle(canvas, (10, h - 40), (210, h - 20), (0, 60, 20), -1)
-            cv2.rectangle(canvas, (10, h - 40), (10 + bar_w, h - 20), (57, 255, 20), -1)
-            cv2.putText(canvas, "SES SEVIYESI", (10, h - 45), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 90), 1)
-
-            cv2.putText(canvas, "GHOSTSHELL", (max(10, w // 2 - 80), 30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (57, 255, 20), 2)
-            status_txt = f"en yakin: {nearest_ip} ({nearest_latency_ms:.1f}ms)" if nearest_ip else wifi_info_text
-            cv2.putText(canvas, status_txt[:45], (max(10, w // 2 - 120), 55), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 90), 1)
-
-            while not log_queue.empty():
-                item = log_queue.get()
-                log_lines.append(item)
-                print(item, flush=True)
-
-            panel_x = max(10, w - 430)
-            panel_h = 10 + 20 * len(log_lines) + 10
-            cv2.rectangle(canvas, (panel_x, 10), (w - 10, 10 + panel_h), (0, 20, 8), -1)
-            cv2.rectangle(canvas, (panel_x, 10), (w - 10, 10 + panel_h), (0, 255, 90), 1)
-            for idx, line in enumerate(log_lines):
-                text = line if len(line) < 60 else line[:57] + "..."
-                cv2.putText(canvas, text, (panel_x + 6, 28 + idx * 20), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 255, 90), 1, cv2.LINE_AA)
-
-            cv2.putText(canvas, "[s] tara  [c] temizle  [q] cikis", (10, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 180, 60), 1)
-
-            if gui_available:
-                try:
-                    cv2.imshow(window_name, canvas)
-                    key = cv2.waitKey(1) & 0xFF
-                    if key == ord("q"):
-                        break
-                    elif key == ord("s"):
-                        start_scan()
-                    elif key == ord("c"):
-                        draw_layer[:] = 0
-                except Exception as e:
-                    gui_available = False
-                    log(f"GUI hatasi: {e}")
-                    time.sleep(0.5)
-            else:
-                time.sleep(0.5)
-
-    except KeyboardInterrupt:
-        pass
-    finally:
-        if hands is not None:
-            try:
-                hands.close()
-            except Exception:
-                pass
-        cam.release()
-        if gui_available:
-            try:
-                cv2.destroyAllWindows()
-            except Exception:
-                pass
-
-
 if __name__ == "__main__":
-    main()
+    GhostShellApp().run()
