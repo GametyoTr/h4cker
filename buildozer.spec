@@ -11,11 +11,10 @@ fullscreen = 0
 android.permissions = INTERNET,ACCESS_NETWORK_STATE,ACCESS_WIFI_STATE,CAMERA
 android.api = 33
 android.minapi = 21
-android.ndk = 25b
 android.build_tools_version = 35.0.0
 android.accept_sdk_license = True
 android.archs = arm64-v8a
-p4a.branch = v2024.01.21
+p4a.branch = v2026.05.09
 
 [buildozer]
 log_level = 2
