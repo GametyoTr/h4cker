@@ -14,7 +14,7 @@ android.minapi = 21
 android.ndk = 25b
 android.build_tools_version = 35.0.0
 android.accept_sdk_license = True
-android.archs = arm64-v8a,armeabi-v7a
+android.archs = arm64-v8a
 p4a.branch = v2024.01.21
 
 [buildozer]
