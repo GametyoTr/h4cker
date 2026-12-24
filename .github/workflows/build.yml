@@ -20,7 +20,8 @@ jobs:
           sudo apt-get update --fix-missing
           sudo apt-get install -y \
             git zip unzip openjdk-17-jdk python3-pip autoconf libtool pkg-config \
-            zlib1g-dev libncurses-dev cmake libffi-dev libssl-dev
+            zlib1g-dev libncurses-dev cmake libffi-dev libssl-dev libtool-bin libltdl-dev \
+            build-essential bc autoconf-archive
 
       - name: Install Android SDK packages
         run: |
@@ -41,6 +42,8 @@ jobs:
           export JAVA_HOME="$JAVA_HOME_17_X64"
           export PATH="$JAVA_HOME/bin:$PATH"
           export ANDROIDSDK="$ANDROID_HOME"
+          export ACLOCAL_PATH="/usr/share/aclocal"
+          libtoolize --copy --force
           sudo mkdir -p "$ANDROID_HOME/tools/bin"
           sudo ln -sf "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "$ANDROID_HOME/tools/bin/sdkmanager"
           buildozer -v android debug
