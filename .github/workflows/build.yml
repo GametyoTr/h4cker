@@ -22,13 +22,23 @@ jobs:
             git zip unzip openjdk-17-jdk python3-pip autoconf libtool pkg-config \
             zlib1g-dev libncurses-dev cmake libffi-dev libssl-dev
 
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager \
+            "platforms;android-33" \
+            "build-tools;35.0.0" \
+            "platform-tools"
+
       - name: Install Buildozer and Cython
         run: |
           pip install --upgrade pip wheel setuptools
           pip install "cython<3.0" buildozer
 
       - name: Build Android APK
-        run: buildozer -v android debug
+        run: |
+          export ANDROIDSDK="$ANDROID_HOME"
+          buildozer -v android debug
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

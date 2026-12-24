@@ -5,14 +5,17 @@ package.domain = org.ghostshell
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas
 version = 0.1
-requirements = python3,kivy,pillow
+requirements = python3,kivy==2.3.1,pillow
 orientation = portrait
 fullscreen = 0
 android.permissions = INTERNET,ACCESS_NETWORK_STATE,ACCESS_WIFI_STATE,CAMERA
 android.api = 33
 android.minapi = 21
-android.build_tools_version = 33.0.2
+android.ndk = 25b
+android.build_tools_version = 35.0.0
 android.accept_sdk_license = True
+android.archs = arm64-v8a,armeabi-v7a
+p4a.branch = stable
 
 [buildozer]
 log_level = 2
