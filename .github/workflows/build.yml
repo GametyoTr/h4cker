@@ -1,5 +1,8 @@
 name: Build APK
-on: [push, workflow_dispatch]
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   build:
@@ -22,13 +25,14 @@ jobs:
       - name: Install Buildozer and Cython
         run: |
           pip install --upgrade pip wheel setuptools
-          pip install cython==0.29.36 buildozer
+          pip install "cython<3.0" buildozer
 
       - name: Build Android APK
-        run: buildozer android debug
+        run: buildozer -v android debug
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
+        if: success()
         with:
           name: ghostshell-apk
           path: bin/*.apk
